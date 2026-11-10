@@ -1855,6 +1855,19 @@ void rtw_pci_shutdown(struct pci_dev *pdev)
 	rtwdev = hw->priv;
 	chip = rtwdev->chip;
 
+#ifdef CONFIG_LEDS_CLASS
+	if (rtwdev->led_registered) {
+		struct led_classdev *led = &rtwdev->led_cdev;
+
+		/* Drain LED callbacks while the PCI registers are accessible. */
+		mutex_lock(&led->led_access);
+		led_sysfs_disable(led);
+		mutex_unlock(&led->led_access);
+		led_classdev_unregister(led);
+		rtwdev->led_registered = false;
+	}
+#endif
+
 	if (chip->ops->shutdown)
 		chip->ops->shutdown(rtwdev);
 
