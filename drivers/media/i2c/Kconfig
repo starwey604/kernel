@@ -66,6 +66,20 @@ config VIDEO_AR0230
 	  To compile this driver as a module, choose M here: the
 	  module will be called ar0230.
 
+config VIDEO_AR0234
+	tristate "onsemi AR0234 sensor support (Rockchip port)"
+	depends on I2C && VIDEO_DEV
+	select MEDIA_CONTROLLER
+	select VIDEO_V4L2_SUBDEV_API
+	select V4L2_FWNODE
+	help
+	  V4L2 driver for the onsemi AR0234/AR0234CS global shutter sensor,
+	  including the DECXIN-3478V1 two-lane and four-lane RAW10 profiles.
+	  Supports a 24 MHz input clock and 2/4-lane CSI-2.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called ar0234.
+
 config VIDEO_AR0521
 	tristate "ON Semiconductor AR0521 sensor support"
 	depends on I2C && VIDEO_DEV
