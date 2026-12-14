@@ -13,6 +13,14 @@ menuconfig UIO
 
 if UIO
 
+config UIO_ZENITH_AMP
+	tristate "Zenith RK3576 AMP shared memory"
+	depends on ARM64 && ARM64_4K_PAGES && OF
+	help
+	  Map 64 KiB of reserved no-map RAM for the RK3576 bus MCU benchmark.
+	  One exclusive owner; M0 data is read-only, host control is writable.
+	  Normal non-cacheable mappings, no notification interrupt in ABI v1.
+
 config UIO_CIF
 	tristate "generic Hilscher CIF Card driver"
 	depends on PCI

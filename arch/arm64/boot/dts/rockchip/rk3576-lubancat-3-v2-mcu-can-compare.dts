@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/* Internal-loopback comparison only. Unbind Linux CAN before RUN_CAN. */
+#include "rk3576-lubancat-3-v2-mcu-can-loopback.dts"
+&amp_shmem_uio {
+	reg = <0x0 0x2acd5000 0x0 0x1000>;
+};
+&rockchip_amp {
+	clocks = <&cru FCLK_BUS_CM0_CORE>, <&cru CLK_BUS_CM0_RTC>,
+		<&cru FCLK_PMU_CM0_CORE>, <&cru CLK_PMU_CM0_RTC>,
+		<&cru PCLK_MAILBOX0>, <&cru SCLK_UART5>, <&cru PCLK_UART5>,
+		<&cru PCLK_BUSTIMER1>, <&cru CLK_TIMER10>, <&cru CLK_TIMER11>,
+		<&cru HCLK_CAN0>, <&cru CLK_CAN0>;
+	assigned-clocks = <&cru CLK_BUS_CM0_RTC>, <&cru CLK_CAN0>;
+	assigned-clock-parents = <&xin24m>, <0>;
+	assigned-clock-rates = <24000000>, <200000000>;
+};

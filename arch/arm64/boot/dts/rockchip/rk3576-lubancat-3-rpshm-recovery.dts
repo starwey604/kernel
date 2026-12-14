@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+#include "rk3576-lubancat-3-v2-mcu-can-compare.dts"
+/ {
+    rpshm-reset-test {
+        compatible = "rpshm,rk3576-reset-test";
+        resets = <&cru SRST_F_BUS_CM0_CORE>;
+        reset-names = "core";
+    };
+};
+/* No RPMsg/vring reinitialization during the retained-MCU kexec test. */
+&rpmsg { status = "disabled"; };

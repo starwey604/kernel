@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/misc/zenith,rk3576-amp-shm-v1.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+title: Zenith RK3576 AMP shared-memory transport
+maintainers:
+  - Starwey <moonbite233@gmail.com>
+description: |
+  Project-local v1 transport. The first 64 KiB of a no-map reserved RAM region
+  is shared with the bus MCU. Linux maps the first 48 KiB read-only and the
+  last 16 KiB read-write, both Normal-NC. There is no interrupt resource.
+properties:
+  compatible:
+    const: zenith,rk3576-amp-shm-v1
+  reg:
+    maxItems: 1
+    description: Optional read-only TIMER11 page, 0x2acd5000, for shared timestamps.
+  memory-region:
+    maxItems: 1
+required:
+  - compatible
+  - memory-region
+additionalProperties: false
+...

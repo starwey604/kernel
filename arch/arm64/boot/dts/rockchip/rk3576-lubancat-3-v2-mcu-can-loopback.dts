@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/* Test-only variant: internal loopback, no external CAN pin mux changes. */
+#include "rk3576-lubancat-3-v2-mcu.dts"
+
+/ {
+	model = "EmbedFire LubanCat-3-v2 (AMP / CAN internal loopback test)";
+};
+
+&can0 {
+	assigned-clocks = <&cru CLK_CAN0>;
+	assigned-clock-rates = <200000000>;
+	/* Classic CAN: header + 8-byte payload occupy four words in the FIFO. */
+	rockchip,rx-max-data = <4>;
+	status = "okay";
+};

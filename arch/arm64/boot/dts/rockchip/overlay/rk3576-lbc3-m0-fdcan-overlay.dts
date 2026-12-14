@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/dts-v1/;
+/plugin/;
+#include <dt-bindings/clock/rockchip,rk3576-cru.h>
+
+/* Apply to the LBC3 #103 RPShm recovery DTB, not a stock board DTB.
+ * The AMP driver holds the two clock pairs and claims the four header pins.
+ * Preserve the recovery image's UART5, timer and mailbox resources. */
+&can0 { status = "disabled"; };
+&can1 { status = "disabled"; };
+
+&rockchip_amp {
+    pinctrl-0 = <&uart5m0_xfer &can0m2_pins &can1m3_pins>;
+    clocks = <&cru FCLK_BUS_CM0_CORE>, <&cru CLK_BUS_CM0_RTC>,
+             <&cru FCLK_PMU_CM0_CORE>, <&cru CLK_PMU_CM0_RTC>,
+             <&cru PCLK_MAILBOX0>, <&cru SCLK_UART5>, <&cru PCLK_UART5>,
+             <&cru PCLK_BUSTIMER1>, <&cru CLK_TIMER10>, <&cru CLK_TIMER11>,
+             <&cru HCLK_CAN0>, <&cru CLK_CAN0>, <&cru HCLK_CAN1>, <&cru CLK_CAN1>;
+    assigned-clocks = <&cru CLK_BUS_CM0_RTC>, <&cru CLK_CAN0>, <&cru CLK_CAN1>;
+    assigned-clock-parents = <&xin24m>, <0>, <0>;
+    assigned-clock-rates = <24000000>, <200000000>, <200000000>;
+};

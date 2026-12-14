@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/* Existing AMP reserve and TIMER10/11 clock ownership are in rk3576-amp.dtsi. */
+/ {
+	amp_shmem_uio: amp-shmem-uio {
+		compatible = "zenith,rk3576-amp-shm-v1";
+		memory-region = <&amp_shmem_reserved>;
+		status = "okay";
+	};
+};
+
+/* The benchmark RTOS uses SYSTICK_EXT_SRC=24 MHz. The reset parent is 32 kHz;
+ * merely holding the gate open makes a 20 ms control sleep last ~14.6 seconds.
+ * Keep the source/rate contract explicit on the AMP owner, not in UIO mmap.
+ */
+&rockchip_amp {
+	assigned-clocks = <&cru CLK_BUS_CM0_RTC>;
+	assigned-clock-parents = <&xin24m>;
+	assigned-clock-rates = <24000000>;
+};

@@ -2594,13 +2594,31 @@ static int pl330_pause(struct dma_chan *chan)
 	return 0;
 }
 
+static void pl330_synchronize(struct dma_chan *chan)
+{
+	struct dma_pl330_chan *pch = to_pchan(chan);
+	struct pl330_dmac *pl330 = pch->dmac;
+	struct amba_device *adev = to_amba_device(pl330->ddma.dev);
+	int i;
+
+	/* Termination stopped new channel events. Drain an IRQ already dispatching
+	 * a completion, then the fault dispatcher, then this channel's callback. */
+	for (i = 0; i < AMBA_NR_IRQS && adev->irq[i]; i++)
+		synchronize_irq(adev->irq[i]);
+	tasklet_kill(&pl330->tasks);
+	tasklet_kill(&pch->task);
+}
+
 static void pl330_free_chan_resources(struct dma_chan *chan)
 {
 	struct dma_pl330_chan *pch = to_pchan(chan);
 	struct pl330_dmac *pl330 = pch->dmac;
 	unsigned long flags;
 
-	tasklet_kill(&pch->task);
+	/* release_channel() queues abort callbacks for outstanding requests.
+	 * Clear them and drain callbacks before invalidating pch->thread. */
+	pl330_terminate_all(chan);
+	pl330_synchronize(chan);
 
 	pm_runtime_get_sync(pch->dmac->ddma.dev);
 	spin_lock_irqsave(&pl330->lock, flags);
@@ -3442,6 +3460,7 @@ pl330_probe(struct amba_device *adev, const struct amba_id *id)
 	pd->device_config = pl330_config;
 	pd->device_pause = pl330_pause;
 	pd->device_terminate_all = pl330_terminate_all;
+	pd->device_synchronize = pl330_synchronize;
 	pd->device_issue_pending = pl330_issue_pending;
 	pd->src_addr_widths = PL330_DMA_BUSWIDTHS;
 	pd->dst_addr_widths = PL330_DMA_BUSWIDTHS;

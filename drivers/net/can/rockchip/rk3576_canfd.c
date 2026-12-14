@@ -28,6 +28,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/dma-mapping.h>
 #include <linux/dmaengine.h>
+#include <linux/ethtool.h>
 
 /* registers definition */
 enum rk3576_canfd_reg {
@@ -364,6 +365,10 @@ struct rk3576_canfd {
 	bool use_dma;
 	u32 dma_size;
 	int quota;
+	int rx_pos;
+	bool running;
+	bool dma_inflight;
+	u64 dma_submitted, dma_completed, dma_empty, dma_failed, dma_aborted;
 	struct dma_chan *rxchan;
 	u32 *rxbuf;
 	dma_addr_t rx_dma_src_addr;
@@ -605,7 +610,10 @@ static int rk3576_canfd_start(struct net_device *ndev)
 
 	/* Loopback Mode */
 	if (rcan->can.ctrlmode & CAN_CTRLMODE_LOOPBACK) {
-		val |= MODE_LBACK;
+		/* TRM 35.5.4: self-transmitted frames reach RX storage only
+		 * with RXSTX enabled, including in internal loopback mode.
+		 */
+		val |= MODE_LBACK | MODE_RXSTX;
 		rk3576_canfd_write(rcan, CANFD_ERROR_MASK, ACK_ERROR_MASK);
 	} else if (rcan->can.ctrlmode & CAN_CTRLMODE_LISTENONLY) {
 		val |= MODE_SILENT;
@@ -657,6 +665,48 @@ static int rk3576_canfd_stop(struct net_device *ndev)
 	return 0;
 }
 
+
+/* IRQ, DMA callback and NAPI must all be quiescent before reset/free. */
+static void rk3576_canfd_quiesce(struct net_device *ndev)
+{
+	struct rk3576_canfd *rcan = netdev_priv(ndev);
+
+	WRITE_ONCE(rcan->running, false);
+	disable_irq(ndev->irq);
+	rk3576_canfd_write(rcan, CANFD_INT_MASK, 0xffffffff);
+	rk3576_canfd_write(rcan, CANFD_DMA_CTRL, 0);
+	if (rcan->use_dma) {
+		if (READ_ONCE(rcan->dma_inflight))
+			rcan->dma_aborted++;
+		dmaengine_terminate_sync(rcan->rxchan);
+	}
+	napi_disable(&rcan->napi);
+	rk3576_canfd_stop(ndev);
+	rcan->quota = 0;
+	rcan->rx_pos = 0;
+	WRITE_ONCE(rcan->dma_inflight, false);
+}
+
+static int rk3576_canfd_activate(struct net_device *ndev)
+{
+	struct rk3576_canfd *rcan = netdev_priv(ndev);
+	int ret;
+
+	rcan->quota = 0;
+	rcan->rx_pos = 0;
+	WRITE_ONCE(rcan->dma_inflight, false);
+	napi_enable(&rcan->napi);
+	WRITE_ONCE(rcan->running, true);
+	ret = rk3576_canfd_start(ndev);
+	if (ret) {
+		WRITE_ONCE(rcan->running, false);
+		napi_disable(&rcan->napi);
+		return ret;
+	}
+	enable_irq(ndev->irq);
+	return 0;
+}
+
 static int rk3576_canfd_set_mode(struct net_device *ndev,
 				 enum can_mode mode)
 {
@@ -664,7 +714,8 @@ static int rk3576_canfd_set_mode(struct net_device *ndev,
 
 	switch (mode) {
 	case CAN_MODE_START:
-		err = rk3576_canfd_start(ndev);
+		rk3576_canfd_quiesce(ndev);
+		err = rk3576_canfd_activate(ndev);
 		if (err) {
 			netdev_err(ndev, "starting CANFD controller failed!\n");
 			return err;
@@ -820,37 +871,28 @@ static int rk3576_canfd_rx(struct net_device *ndev, u32 addr)
  *
  * Return: number of packets received
  */
-static int rk3576_canfd_rx_poll(struct napi_struct *napi, int quota)
+static int rk3576_canfd_rx_poll(struct napi_struct *napi, int budget)
 {
 	struct net_device *ndev = napi->dev;
 	struct rk3576_canfd *rcan = netdev_priv(ndev);
-	int work_done = 0, cnt = 0;
+	int work_done = 0, available;
 
 	if (rcan->use_dma) {
-		while (work_done < rcan->quota)
-			work_done += rk3576_canfd_rx(ndev, work_done);
-
-		if (work_done <= rcan->rx_fifo_depth) {
-			napi_complete_done(napi, work_done);
-			rk3576_canfd_write(rcan, CANFD_INT_MASK, INT_ENABLE);
+		while (work_done < budget && rcan->rx_pos < rcan->quota) {
+			work_done += rk3576_canfd_rx(ndev, rcan->rx_pos);
+			rcan->rx_pos++;
 		}
 	} else {
-		quota = (rk3576_canfd_read(rcan, CANFD_STR_STATE) & rcan->rx_fifo_mask) >>
-			rcan->rx_fifo_shift;
-		quota = quota / rcan->rx_max_data;
-		cnt = (rk3576_canfd_read(rcan, CANFD_STR_STATE) & INTM_CNT_MASK) >> INTM_CNT_SHIFT;
-		if (quota != cnt)
-			quota = ((rk3576_canfd_read(rcan, CANFD_STR_STATE) & rcan->rx_fifo_mask) >>
-				rcan->rx_fifo_shift) / rcan->rx_max_data;
-
-		while (work_done < quota)
+		available = (rk3576_canfd_read(rcan, CANFD_STR_STATE) &
+			     rcan->rx_fifo_mask) >> rcan->rx_fifo_shift;
+		available /= rcan->rx_max_data;
+		while (work_done < min(available, budget))
 			work_done += rk3576_canfd_rx(ndev, CANFD_RXFRD);
-
-		if (work_done <= rcan->rx_fifo_depth) {
-			napi_complete_done(napi, work_done);
-			rk3576_canfd_write(rcan, CANFD_INT_MASK, INT_ENABLE);
-		}
 	}
+
+	if (work_done < budget && napi_complete_done(napi, work_done) &&
+	    READ_ONCE(rcan->running))
+		rk3576_canfd_write(rcan, CANFD_INT_MASK, INT_ENABLE);
 	return work_done;
 }
 
@@ -858,36 +900,47 @@ static void rk3576_canfd_rx_dma_callback(void *data)
 {
 	struct rk3576_canfd *rcan = data;
 
-	napi_schedule(&rcan->napi);
+	rcan->dma_completed++;
+	WRITE_ONCE(rcan->dma_inflight, false);
+	if (READ_ONCE(rcan->running))
+		napi_schedule(&rcan->napi);
 }
 
+/* Return 1 for a submitted transfer, 0 for an empty FIFO, or an error. */
 static int rk3576_canfd_rx_dma(struct rk3576_canfd *rcan)
 {
-	struct dma_async_tx_descriptor *rxdesc = NULL;
-	int quota = 0, cnt = 0;
+	struct dma_async_tx_descriptor *rxdesc;
+	dma_cookie_t cookie;
+	u32 state;
+	int words, frames;
 
-	quota = (rk3576_canfd_read(rcan, CANFD_STR_STATE) & rcan->rx_fifo_mask) >>
-		rcan->rx_fifo_shift;
-	quota = quota / rcan->rx_max_data;
-	cnt = (rk3576_canfd_read(rcan, CANFD_STR_STATE) & INTM_CNT_MASK) >> INTM_CNT_SHIFT;
-
-	if (quota != cnt)
-		quota = ((rk3576_canfd_read(rcan, CANFD_STR_STATE) & rcan->rx_fifo_mask) >>
-			rcan->rx_fifo_shift) / rcan->rx_max_data;
-
-	rcan->quota = quota;
-	if (rcan->quota == 0)
-		return 1;
+	state = rk3576_canfd_read(rcan, CANFD_STR_STATE);
+	words = (state & rcan->rx_fifo_mask) >> rcan->rx_fifo_shift;
+	frames = (state & INTM_CNT_MASK) >> INTM_CNT_SHIFT;
+	/* A frame can be entering storage. Never DMA beyond complete frames. */
+	rcan->quota = min(words / rcan->rx_max_data, frames);
+	rcan->rx_pos = 0;
+	if (!rcan->quota) {
+		rcan->dma_empty++;
+		return 0;
+	}
 
 	rxdesc = dmaengine_prep_slave_single(rcan->rxchan, rcan->rx_dma_dst_addr,
-					     rcan->dma_size * rcan->quota, DMA_DEV_TO_MEM, 0);
-	if (!rxdesc)
-		return -EBUSY;
-
+					     rcan->dma_size * rcan->quota, DMA_DEV_TO_MEM,
+					     DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
+	if (!rxdesc) {
+		rcan->dma_failed++;
+		return -ENOMEM;
+	}
 	rxdesc->callback = rk3576_canfd_rx_dma_callback;
 	rxdesc->callback_param = rcan;
-
-	dmaengine_submit(rxdesc);
+	cookie = dmaengine_submit(rxdesc);
+	if (dma_submit_error(cookie)) {
+		rcan->dma_failed++;
+		return cookie;
+	}
+	WRITE_ONCE(rcan->dma_inflight, true);
+	rcan->dma_submitted++;
 	dma_async_issue_pending(rcan->rxchan);
 	return 1;
 }
@@ -902,6 +955,8 @@ static int rk3576_canfd_err(struct net_device *ndev, u32 isr)
 	u32 sta_reg;
 
 	skb = alloc_can_err_skb(ndev, &cf);
+	if (!skb)
+		return -ENOMEM;
 
 	rxerr = rk3576_canfd_read(rcan, CANFD_RXERRORCNT);
 	txerr = rk3576_canfd_read(rcan, CANFD_TXERRORCNT);
@@ -970,6 +1025,7 @@ static irqreturn_t rk3576_canfd_interrupt(int irq, void *dev_id)
 		      BUS_ERR_INT | BUS_OFF_INT | BUSOFF_RCY_INT |
 		      BUS_OFF_RECOVERY_INT | RX_STR_FULL_INT;
 	u32 isr;
+	bool rearm_rx = false;
 
 	isr = rk3576_canfd_read(rcan, CANFD_INT);
 	if ((isr & RX_STR_TIMEOUT_INT) || (isr & ISM_WTM_INT) || (isr & RX_STR_FULL_INT)) {
@@ -977,7 +1033,7 @@ static irqreturn_t rk3576_canfd_interrupt(int irq, void *dev_id)
 				   ISM_WTM_INT | RX_STR_TIMEOUT_INT |
 				   RX_FINISH_INT);
 		if (rcan->use_dma)
-			rk3576_canfd_rx_dma(rcan);
+			rearm_rx = rk3576_canfd_rx_dma(rcan) <= 0;
 		else
 			napi_schedule(&rcan->napi);
 	}
@@ -996,6 +1052,9 @@ static irqreturn_t rk3576_canfd_interrupt(int irq, void *dev_id)
 	}
 
 	rk3576_canfd_write(rcan, CANFD_INT, isr);
+	/* No DMA callback will rearm RX for an empty/failed submission. */
+	if (rearm_rx)
+		rk3576_canfd_write(rcan, CANFD_INT_MASK, INT_ENABLE);
 	return IRQ_HANDLED;
 }
 
@@ -1016,13 +1075,12 @@ static int rk3576_canfd_open(struct net_device *ndev)
 		goto exit;
 	}
 
-	err = rk3576_canfd_start(ndev);
+	err = rk3576_canfd_activate(ndev);
 	if (err) {
 		netdev_err(ndev, "could not start CANFD peripheral\n");
 		goto exit_can_start;
 	}
 
-	napi_enable(&rcan->napi);
 	netif_start_queue(ndev);
 
 	netdev_dbg(ndev, "%s\n", __func__);
@@ -1040,14 +1098,48 @@ static int rk3576_canfd_close(struct net_device *ndev)
 	struct rk3576_canfd *rcan = netdev_priv(ndev);
 
 	netif_stop_queue(ndev);
-	napi_disable(&rcan->napi);
-	rk3576_canfd_stop(ndev);
+	rk3576_canfd_quiesce(ndev);
 	close_candev(ndev);
 	pm_runtime_put(rcan->dev);
 
 	netdev_dbg(ndev, "%s\n", __func__);
 	return 0;
 }
+
+static const char rk3576_canfd_stat_names[][ETH_GSTRING_LEN] = {
+	"rx_dma_submitted", "rx_dma_completed", "rx_dma_empty",
+	"rx_dma_failed", "rx_dma_aborted", "rx_dma_inflight",
+};
+
+static int rk3576_canfd_get_sset_count(struct net_device *ndev, int sset)
+{
+	return sset == ETH_SS_STATS ? ARRAY_SIZE(rk3576_canfd_stat_names) : -EOPNOTSUPP;
+}
+
+static void rk3576_canfd_get_strings(struct net_device *ndev, u32 sset, u8 *data)
+{
+	if (sset == ETH_SS_STATS)
+		memcpy(data, rk3576_canfd_stat_names, sizeof(rk3576_canfd_stat_names));
+}
+
+static void rk3576_canfd_get_stats(struct net_device *ndev,
+				 struct ethtool_stats *stats, u64 *data)
+{
+	struct rk3576_canfd *rcan = netdev_priv(ndev);
+
+	data[0] = READ_ONCE(rcan->dma_submitted);
+	data[1] = READ_ONCE(rcan->dma_completed);
+	data[2] = READ_ONCE(rcan->dma_empty);
+	data[3] = READ_ONCE(rcan->dma_failed);
+	data[4] = READ_ONCE(rcan->dma_aborted);
+	data[5] = READ_ONCE(rcan->dma_inflight);
+}
+
+static const struct ethtool_ops rk3576_canfd_ethtool_ops = {
+	.get_sset_count = rk3576_canfd_get_sset_count,
+	.get_strings = rk3576_canfd_get_strings,
+	.get_ethtool_stats = rk3576_canfd_get_stats,
+};
 
 static const struct net_device_ops rk3576_canfd_netdev_ops = {
 	.ndo_open = rk3576_canfd_open,
@@ -1070,7 +1162,7 @@ static int __maybe_unused rk3576_canfd_suspend(struct device *dev)
 	if (netif_running(ndev)) {
 		netif_stop_queue(ndev);
 		netif_device_detach(ndev);
-		rk3576_canfd_stop(ndev);
+		rk3576_canfd_quiesce(ndev);
 	}
 
 	return pm_runtime_force_suspend(dev);
@@ -1095,7 +1187,7 @@ static int __maybe_unused rk3576_canfd_resume(struct device *dev)
 	}
 
 	if (netif_running(ndev)) {
-		ret = rk3576_canfd_start(ndev);
+		ret = rk3576_canfd_activate(ndev);
 		if (ret) {
 			dev_err(dev, "rk3576_canfd_chip_start failed on resume\n");
 			return ret;
@@ -1207,23 +1299,18 @@ static int rk3576_canfd_probe(struct platform_device *pdev)
 	}
 	rcan = netdev_priv(ndev);
 
-	/* register interrupt handler */
-	err = devm_request_irq(&pdev->dev, irq, rk3576_canfd_interrupt,
-			       0, ndev->name, ndev);
-	if (err) {
-		dev_err(&pdev->dev, "request_irq err: %d\n", err);
-		return err;
-	}
-
 	rcan->reset = devm_reset_control_array_get(&pdev->dev, false, false);
 	if (IS_ERR(rcan->reset)) {
 		if (PTR_ERR(rcan->reset) != -EPROBE_DEFER)
 			dev_err(&pdev->dev, "failed to get canfd reset lines\n");
-		return PTR_ERR(rcan->reset);
+		err = PTR_ERR(rcan->reset);
+		goto err_free_candev;
 	}
 	rcan->num_clks = devm_clk_bulk_get_all(&pdev->dev, &rcan->clks);
-	if (rcan->num_clks < 1)
-		return -ENODEV;
+	if (rcan->num_clks < 1) {
+		err = rcan->num_clks < 0 ? rcan->num_clks : -ENODEV;
+		goto err_free_candev;
+	}
 
 	rcan->mode = (unsigned long)of_device_get_match_data(&pdev->dev);
 
@@ -1273,6 +1360,7 @@ static int rk3576_canfd_probe(struct platform_device *pdev)
 		rk3576_canfd_dma_init(rcan);
 
 	ndev->netdev_ops = &rk3576_canfd_netdev_ops;
+	ndev->ethtool_ops = &rk3576_canfd_ethtool_ops;
 	ndev->irq = irq;
 	ndev->flags |= IFF_ECHO;
 
@@ -1280,25 +1368,32 @@ static int rk3576_canfd_probe(struct platform_device *pdev)
 	SET_NETDEV_DEV(ndev, &pdev->dev);
 
 	pm_runtime_enable(&pdev->dev);
-	err = pm_runtime_get_sync(&pdev->dev);
+	err = pm_runtime_resume_and_get(&pdev->dev);
 	if (err < 0) {
 		dev_err(&pdev->dev, "%s: pm_runtime_get failed(%d)\n",
 			__func__, err);
 		goto err_pmdisable;
 	}
 	netif_napi_add(ndev, &rcan->napi, rk3576_canfd_rx_poll);
+	err = request_irq(irq, rk3576_canfd_interrupt, IRQF_NO_AUTOEN,
+			  dev_name(&pdev->dev), ndev);
+	if (err)
+		goto err_napi;
 	err = register_candev(ndev);
 	if (err) {
 		dev_err(&pdev->dev, "registering %s failed (err=%d)\n",
 			DRV_NAME, err);
-		goto err_disableclks;
+		goto err_irq;
 	}
 	dev_info(&pdev->dev, "CAN info: use_dma = %d, rx_max_data = %d, fifo_depth = %d\n",
 		 rcan->use_dma, rcan->rx_max_data, rcan->rx_fifo_depth);
 	return 0;
 
-err_disableclks:
-	pm_runtime_put(&pdev->dev);
+err_irq:
+	free_irq(irq, ndev);
+err_napi:
+	netif_napi_del(&rcan->napi);
+	pm_runtime_put_sync(&pdev->dev);
 err_pmdisable:
 	if (rcan->rxbuf) {
 		dma_free_coherent(rcan->dev, rcan->dma_size * rcan->rx_fifo_depth, rcan->rxbuf,
@@ -1308,6 +1403,7 @@ err_pmdisable:
 	if (rcan->rxchan)
 		dma_release_channel(rcan->rxchan);
 	pm_runtime_disable(&pdev->dev);
+err_free_candev:
 	free_candev(ndev);
 
 	return err;
@@ -1318,20 +1414,20 @@ static int rk3576_canfd_remove(struct platform_device *pdev)
 	struct net_device *ndev = platform_get_drvdata(pdev);
 	struct rk3576_canfd *rcan = netdev_priv(ndev);
 
-	if (rcan->rxbuf) {
-		dma_free_coherent(rcan->dev, rcan->dma_size * rcan->rx_fifo_depth, rcan->rxbuf,
-				  rcan->rx_dma_dst_addr);
-		rcan->rxbuf = NULL;
-	}
-
-	if (rcan->rxchan)
-		dma_release_channel(rcan->rxchan);
-
+	/* ndo_stop drains IRQ/DMA/NAPI before any of their storage is freed. */
 	unregister_netdev(ndev);
-	pm_runtime_disable(&pdev->dev);
+	free_irq(ndev->irq, ndev);
+	if (rcan->rxchan) {
+		dmaengine_terminate_sync(rcan->rxchan);
+		dma_release_channel(rcan->rxchan);
+	}
+	if (rcan->rxbuf)
+		dma_free_coherent(rcan->dev, rcan->dma_size * rcan->rx_fifo_depth,
+				  rcan->rxbuf, rcan->rx_dma_dst_addr);
 	netif_napi_del(&rcan->napi);
+	pm_runtime_put_sync(&pdev->dev);
+	pm_runtime_disable(&pdev->dev);
 	free_candev(ndev);
-
 	return 0;
 }
 
@@ -1349,3 +1445,5 @@ module_platform_driver(rk3576_canfd_driver);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Elaine Zhang <zhangqing@rock-chips.com>");
 MODULE_DESCRIPTION("RK3576 CANFD Drivers");
+
+MODULE_VERSION("amp-can-lifecycle-1");
